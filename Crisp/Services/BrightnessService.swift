@@ -588,7 +588,7 @@ final class BrightnessService: @unchecked Sendable {
         }
     }
 
-    private func writeDDCBrightnessCoalesced(percent: Double, for displayID: CGDirectDisplayID) {
+    private func writeDDCBrightnessCoalesced(percent: Double, for displayID: CGDirectDisplayID, preview: Bool = true) {
         // Single choke point for every DDC brightness write: routes the full
         // range to gamma while the monitor is in HDR mode. DDC resumes
         // automatically when HDR goes off.
@@ -607,6 +607,7 @@ final class BrightnessService: @unchecked Sendable {
         let ddcStatus = ddcAvailableLock.withLock { ddcAvailable[displayID] }
         queue.async { [weak self] in
             guard let self else { return }
+            guard preview else { return }
             let isLatest = self.ddcPumpLock.withLock {
                 self.ddcOperationGeneration.isLatestRequest(token, for: displayID)
             }
@@ -768,7 +769,7 @@ final class BrightnessService: @unchecked Sendable {
             return
         }
         if outcome.streak == 3 {
-            Self.log.notice("display \(displayID, privacy: .public): 3 consecutive DDC brightness writes failed, brightness now software gamma until reconnect")
+            Self.log.notice("display \(displayID, privacy: .public): 3 consecutive DDC brightness writes failed, brightness now software gamma")
         }
         queue.async {
             let isLatest = self.ddcPumpLock.withLock {
@@ -1130,6 +1131,26 @@ final class BrightnessService: @unchecked Sendable {
                 return
             }
         }
+    }
+}
+
+// MARK: - Brightness recovery
+
+extension BrightnessService {
+    /// Reuse the existing wake/connect passes and writer: only a successful
+    /// hardware write clears fallback gamma, including its low-brightness blend.
+    @MainActor
+    func retryDDCBrightnessIfNeeded(for display: DisplayInfo) {
+        let id = display.displayID
+        guard !display.hasNativeBrightness, display.brightness <= 100,
+              DisplayManagerAccessor.shared.displays.contains(where: { $0 === display }) else { return }
+        let state = ddcAvailableLock.withLock { (hdrDimmedDisplays.contains(id), ddcAvailable[id]) }
+        guard !state.0 else { return }
+        let leftoverDim = display.brightness >= gammaBlendThreshold
+            && (currentSoftwareBrightness(for: id) ?? 1) < 1
+        guard state.1 == false || leftoverDim else { return }
+        Self.log.notice("display \(id, privacy: .public): retrying DDC brightness after wake or connection")
+        writeDDCBrightnessCoalesced(percent: display.brightness, for: id, preview: false)
     }
 }
 
